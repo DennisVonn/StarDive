@@ -50,6 +50,7 @@ from freefall.stardive.adapters.qwen_realtime import (
     fatal_telemetry_status,
     hosted_error,
     hosted_error_event_code,
+    normalize_native_vad,
     realtime_error_message,
 )
 from ..stardive.audio import (
@@ -144,6 +145,7 @@ from ..types import Frame
 from ..audio.mic_calibration import AudioEvalLog
 from ..stardive.audio_gate import AudioGate
 from .qwen_duplex import QwenDuplex
+from .qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex
 from .speaker_lock import SpeakerExecutionLock
 from . import spoken_decision
 from .agent import offers_open, windows_desktop_open
@@ -825,6 +827,7 @@ class QwenDirectLiveAgent:
         local_transcriber: local_speech.LocalTranscription | None = None,
         eou_default_silence_ms: int = 600,
         eou_speculate_without_probe: bool = False,
+        native_vad: str | bool | None = None,
     ) -> None:
         self.s = session
         self.spec = spec
@@ -955,19 +958,31 @@ class QwenDirectLiveAgent:
         self.speaker_lock = speaker_lock or SpeakerExecutionLock(
             str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
         )
-        self.duplex = (
-            QwenDuplex(
+        self._native_vad_mode = normalize_native_vad(native_vad)
+        if self._native_vad_mode and isinstance(self.adapter, QwenRealtimeAdapter):
+            self.native_vad: QwenNativeVadDuplex | None = QwenNativeVadDuplex(
                 self,
                 self.speaker_lock,
                 audio_gate,
-                local_transcriber,
-                audio_eval,
-                eou_default_silence_ms=eou_default_silence_ms,
-                eou_speculate_without_probe=eou_speculate_without_probe,
+                vad_type=self._native_vad_mode,
+                audio_eval=audio_eval,
             )
-            if isinstance(self.adapter, QwenRealtimeAdapter)
-            else None
-        )
+            self.duplex = None
+        else:
+            self.native_vad = None
+            self.duplex = (
+                QwenDuplex(
+                    self,
+                    self.speaker_lock,
+                    audio_gate,
+                    local_transcriber,
+                    audio_eval,
+                    eou_default_silence_ms=eou_default_silence_ms,
+                    eou_speculate_without_probe=eou_speculate_without_probe,
+                )
+                if isinstance(self.adapter, QwenRealtimeAdapter)
+                else None
+            )
         self.onset_gate = SpeechOnsetGate(rms_threshold=300.0, onset_chunks=5)
         self.vad = SpectralSileroVAD(
             silence_ms=max(650, min(1500, getattr(session.cfg, "live_silence_ms", 650) or 650))
@@ -1247,6 +1262,8 @@ class QwenDirectLiveAgent:
             timer.cancel()
 
     def _is_speaking(self) -> bool:
+        if self.native_vad is not None:
+            return self.native_vad.gate.state == "open" or self.native_vad.current is not None
         if self.duplex is not None:
             return (
                 self.duplex.gate.state == "open" or self.duplex.current is not None or self.duplex.finishing is not None
@@ -1296,10 +1313,13 @@ class QwenDirectLiveAgent:
                     self.adapter.wire_observer = self.replay.wire
             # Adapter selection can change before start. Never dial a transport
             # bound to a different backend.
+            if self.native_vad and not isinstance(self.adapter, QwenRealtimeAdapter):
+                await self.native_vad.close()
+                self.native_vad = None
             if self.duplex and not isinstance(self.adapter, QwenRealtimeAdapter):
                 await self.duplex.close()
                 self.duplex = None
-            if not self.duplex:
+            if not self.duplex and not self.native_vad:
                 await self.adapter.open(self.context.system_prompt)
         except BaseException as exc:
             # Session.live is published only after start() succeeds.
@@ -1343,6 +1363,9 @@ class QwenDirectLiveAgent:
     def discard_audio(self) -> None:
         """Drop buffered microphone audio and release barge-in hold without cancelling a running task."""
         self._discard_pending_audio(cancel_in_flight=not (self.is_running_task() or self._busy))
+        if self.native_vad:
+            self.native_vad.reset_gate()
+            self.native_vad.reset_candidate("cancelled")
         if self.duplex:
             self.duplex.reset_gate()
             self.duplex.reset_candidate("cancelled", include_finishing=True)
@@ -1393,7 +1416,9 @@ class QwenDirectLiveAgent:
                 self._retiring_writer = writer
                 self._write_queue.put_nowait(None)
             try:
-                if self.duplex:
+                if self.native_vad:
+                    await self.native_vad.close()
+                elif self.duplex:
                     await self.duplex.close()
                 else:
                     await self.adapter.close()
@@ -1771,6 +1796,7 @@ class QwenDirectLiveAgent:
             or self._closed
             or self._audio_paused
             or self.vad.is_speaking
+            or (self.native_vad and self.native_vad.gate.state == "open")
             or (self.duplex and self.duplex.gate.state == "open")
             or self._speech_checks
             or not self._queue.empty()
@@ -1801,6 +1827,8 @@ class QwenDirectLiveAgent:
             self._last_pixel_diff_display = None
         self._latest_frame = frame
         self._frame_arrived.set()
+        if self.native_vad is not None:
+            self.native_vad.on_frame(frame)
         if "vision.tile_grid" in getattr(self.s, "capabilities", ()) and not frame.meta.get("meta_received"):
             self._pending_tile_meta[frame.seq] = initial
             self._pending_tile_meta.move_to_end(frame.seq)
@@ -1843,7 +1871,8 @@ class QwenDirectLiveAgent:
         """Async WS ingress: runs 50 Hz duplex AudioGate/VAD inference off the event loop."""
         if self._closed or self._audio_paused or not payload:
             return
-        if self.duplex:
+        controller = self.native_vad or self.duplex
+        if controller:
             self._pcm16_buf.extend(payload)
             if self.flywheel is not None:
                 resampled_packets: list[bytes] = []
@@ -1859,21 +1888,22 @@ class QwenDirectLiveAgent:
                         client_ts=client_ts,
                     )
                     for packet_16k in resampled_packets:
-                        await self.duplex.feed_async(packet_16k, seq, client_ts)
+                        await controller.feed_async(packet_16k, seq, client_ts)
                 return
             packets: list[bytes] = []
             while len(self._pcm16_buf) >= 960:
                 packets.append(bytes(self._pcm16_buf[:960]))
                 del self._pcm16_buf[:960]
             for packet in packets:
-                await self.duplex.feed_async(packet, seq, client_ts)
+                await controller.feed_async(packet, seq, client_ts)
             return
         self.feed_audio_packet(payload, seq, client_ts)
 
     def feed_audio_packet(self, payload: bytes, seq: int | None, client_ts: float | None) -> None:
         if self._closed or self._audio_paused or not payload:
             return
-        if self.duplex:
+        controller = self.native_vad or self.duplex
+        if controller:
             self._pcm16_buf.extend(payload)
             if self.flywheel is not None:
                 # Resample once to 16 kHz (640B per 20ms packet) and feed the same 16 kHz packets
@@ -1891,12 +1921,12 @@ class QwenDirectLiveAgent:
                         client_ts=client_ts,
                     )
                     for packet_16k in resampled_packets:
-                        self.duplex.feed(packet_16k, seq, client_ts)
+                        controller.feed(packet_16k, seq, client_ts)
                 return
             while len(self._pcm16_buf) >= 960:
                 packet = bytes(self._pcm16_buf[:960])
                 del self._pcm16_buf[:960]
-                self.duplex.feed(packet, seq, client_ts)
+                controller.feed(packet, seq, client_ts)
             return
         now = time.monotonic()
         pcm16 = resample_pcm16(payload, self.rate, SAMPLE_RATE)
@@ -2042,10 +2072,11 @@ class QwenDirectLiveAgent:
 
     def flush_audio(self) -> None:
         """Flush buffered speech (useful for finite audio clips in tests/replay)."""
-        if self.duplex:
+        controller = self.native_vad or self.duplex
+        if controller:
             if self._pcm16_buf:
                 self.feed_audio(bytes(960 - len(self._pcm16_buf)))
-            self.duplex.flush()
+            controller.flush()
             return
         self.onset_gate.reset()
         utt = self.vad.flush()
@@ -2057,6 +2088,8 @@ class QwenDirectLiveAgent:
     def revoke_memory(self) -> None:
         """Clear hot window, queued turns, session memory state, SQLite 4 tables, and active WS goal."""
         self._memory_revoked = True
+        if self.native_vad:
+            self.native_vad.reset(preserve_goal=False)
         if self.duplex:
             self.duplex.reset(preserve_goal=False)
         self._cancel_idle_timer()
@@ -2129,6 +2162,8 @@ class QwenDirectLiveAgent:
             self._takeover_paused = False
             self._inspect_next_turn = None
             self._pending_ask_options.clear()
+        if self.native_vad:
+            self.native_vad.takeover = scope == "input"
         if self.duplex:
             self.duplex.takeover = scope == "input"
         self.stats["takeovers"] += 1
@@ -2168,6 +2203,9 @@ class QwenDirectLiveAgent:
                 self._skip_speech(payload.replay_id, reason)
                 if self.duplex and self.duplex.owner is payload:
                     self.duplex.retire(reason)
+            elif kind == "native_vad":
+                payload.cancel_event.set()
+                payload.stop_tx()
         for item in preserved:
             self._queue.put_nowait(item)
 
@@ -2195,7 +2233,10 @@ class QwenDirectLiveAgent:
         return tasks
 
     def _has_queued_task(self) -> bool:
-        return any(kind in ("text", "utterance", "duplex", "mailbox") for kind, _ in getattr(self._queue, "_queue", ()))
+        return any(
+            kind in ("text", "utterance", "duplex", "mailbox", "native_vad")
+            for kind, _ in getattr(self._queue, "_queue", ())
+        )
 
     @property
     def audio_paused(self) -> bool:
@@ -2215,6 +2256,9 @@ class QwenDirectLiveAgent:
         if self._closed or self._retiring or not self.is_running_task():
             return False
         self._audio_paused = True
+        if self.native_vad:
+            self.native_vad.reset_gate()
+            self.native_vad.reset_candidate("cancelled")
         if self.duplex:
             self.duplex.reset_gate()
             self.duplex.reset_candidate("cancelled", include_finishing=True)
@@ -2269,6 +2313,9 @@ class QwenDirectLiveAgent:
         takeover_input = self._last_takeover_scope == "input"
         self._last_takeover_scope = ""
         self._interrupt_reason = "user_takeover" if takeover_input else "cancel_tools"
+        if self.native_vad:
+            self.native_vad.reset(takeover=self.native_vad.takeover, preserve_goal=takeover_input)
+            self.native_vad.takeover = False
         if self.duplex:
             self.duplex.reset(takeover=self.duplex.takeover, preserve_goal=takeover_input)
             self.duplex.takeover = False
@@ -2287,6 +2334,8 @@ class QwenDirectLiveAgent:
         if task is not None and not task.done() and task is not asyncio.current_task():
             tasks.append(task)
             task.cancel()
+        if self.native_vad:
+            tasks.extend(self.native_vad.cleanup)
         if self.duplex:
             tasks.extend(self.duplex.cleanup)
         return tasks
@@ -2581,6 +2630,8 @@ class QwenDirectLiveAgent:
         self._last_interrupt_ts = time.monotonic()
         self._interrupt_seq += 1
         self._interrupt_reason = "text_input"
+        if self.native_vad:
+            self.native_vad.reset()
         if self.duplex:
             self.duplex.reset()
         self._clear_audio_input(speech_reason="superseded", cancel_tx=True, keep_text_turns=False)
@@ -2715,10 +2766,13 @@ class QwenDirectLiveAgent:
                 return
             # Adapter selection can change before start. Never dial a transport
             # bound to a different backend.
+            if self.native_vad and not isinstance(self.adapter, QwenRealtimeAdapter):
+                await self.native_vad.close()
+                self.native_vad = None
             if self.duplex and not isinstance(self.adapter, QwenRealtimeAdapter):
                 await self.duplex.close()
                 self.duplex = None
-            if not self.duplex:
+            if not self.duplex and not self.native_vad:
                 await self.adapter.open(self.context.system_prompt)
             await self._run_utterance(
                 None,
@@ -2786,6 +2840,19 @@ class QwenDirectLiveAgent:
                 break
             if kind == "barge_in":
                 _, stop, interrupted_seq = payload
+                continue
+            if self.native_vad and kind == "native_vad":
+                self._cancel_event.clear()
+                self._busy = True
+                self.turn = self._active_turn = asyncio.create_task(self.native_vad.run(payload))
+                try:
+                    await self.turn
+                except asyncio.CancelledError:
+                    pass
+                finally:
+                    self._busy = False
+                if self._should_retire_paused():
+                    break
                 continue
             if self.duplex and kind in ("duplex", "mailbox"):
                 if kind == "mailbox":
@@ -2995,6 +3062,8 @@ class QwenDirectLiveAgent:
         return None
 
     def _turn_block_reason(self, authority: _TurnAuthority) -> str | None:
+        if self.native_vad and self.native_vad.active and not self.native_vad.active.authorized():
+            return "cancelled"
         if self.duplex and self.duplex.active and not self.duplex.active.authorized():
             return "cancelled"
         if self._cancel_event.is_set():
@@ -3271,6 +3340,7 @@ class QwenDirectLiveAgent:
         text_input: bool = False,
         skip_fast_lane: bool = False,
         utterance_started_at: float | None = None,
+        native_vad_turn: NativeVoiceTurn | None = None,
     ) -> None:
         if stop and audio_pcm:
             if not self._closed and not self.s.stopping:
@@ -3314,7 +3384,9 @@ class QwenDirectLiveAgent:
             and utterance_started_at < pending_confirm_for_turn.created_at
         ):
             # Speech/text that began before the confirmation prompt was shown can never approve or cancel it.
-            if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
+            if native_vad_turn is not None and self.native_vad is not None:
+                await self.native_vad.abort_turn(native_vad_turn, "stale_confirm")
+            elif self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
                 await self.duplex.clear_active_audio()
             elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
                 with suppress(Exception):
@@ -3378,7 +3450,7 @@ class QwenDirectLiveAgent:
             sensitive_intent = is_sensitive_intent(self.context._live_notes)
 
         fast_lane_text = user_note if text_input else local_transcript
-        if pending_confirm_for_turn is not None:
+        if pending_confirm_for_turn is not None or native_vad_turn is not None:
             skip_fast_lane = True
         if fast_lane_text and not skip_fast_lane:
             handled_strategy = False
@@ -3598,11 +3670,17 @@ class QwenDirectLiveAgent:
         index = 0
         early_confirm_done = False
         pure_audio_confirm_turn = False
+        active_native_turn: NativeVoiceTurn | None = native_vad_turn
         try:
             if pending_confirm_for_turn is not None:
                 confirm_reply = (user_note if text_input else local_transcript).strip()
+                if not confirm_reply and active_native_turn is not None:
+                    confirm_reply = (active_native_turn.transcript or active_native_turn.transcript_partial).strip()
                 if confirm_reply and _is_confirm_cancel_phrase(confirm_reply):
-                    if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
+                    if active_native_turn is not None and self.native_vad is not None:
+                        await self.native_vad.abort_turn(active_native_turn, "confirm_cancelled")
+                        active_native_turn = None
+                    elif self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
                         await self.duplex.clear_active_audio()
                     elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
                         with suppress(Exception):
@@ -3614,6 +3692,10 @@ class QwenDirectLiveAgent:
                     await self._emit_reply("已取消该操作。", text_input=text_input)
                     outcome = "done"
                     early_confirm_done = True
+                elif active_native_turn is not None and active_native_turn.audio_only_confirm:
+                    # Native VAD already isolated screen pixels and sent the confirmation prompt;
+                    # let the live response stream drive confirm_allow / confirm_deny directly.
+                    pure_audio_confirm_turn = True
                 elif confirm_reply and _is_confirm_approve_phrase(
                     confirm_reply, pending_confirm_for_turn, text_input=text_input
                 ):
@@ -3766,7 +3848,7 @@ class QwenDirectLiveAgent:
 
                 # Duplex planning may produce only an observation or a reply.
                 # Gate the resulting desktop input, not the next model step.
-                if not self.duplex:
+                if not self.duplex and not self.native_vad:
                     await self.wait_for_speech()
                 if self._cancel_event.is_set() or self._closed:
                     break
@@ -3776,7 +3858,17 @@ class QwenDirectLiveAgent:
                     pending_prestreamed = bool(self.duplex.active and self.duplex.active.sent)
                     if index == 0 and self.duplex.active is not None and self.duplex.active.preview is not None:
                         preview_speech = self.duplex.active
-                raw_frame = await self._get_latest_frame(authority=turn_authority, barrier=barrier)
+                step_native_turn = active_native_turn if index == 0 else None
+                active_native_turn = None
+                if (
+                    step_native_turn is not None
+                    and step_native_turn.raw_frame is not None
+                    and self.s.frame_hold(step_native_turn.raw_frame) is None
+                    and not self._sharing_disabled()
+                ):
+                    raw_frame = step_native_turn.raw_frame
+                else:
+                    raw_frame = await self._get_latest_frame(authority=turn_authority, barrier=barrier)
                 if raw_frame is None:
                     reason = getattr(self, "_no_frame_reason", "") or (
                         "frame_held" if self.s.frame_hold() is not None else "no_frame"
@@ -3805,6 +3897,9 @@ class QwenDirectLiveAgent:
 
                 audio_only_confirm_step = (
                     pure_audio_confirm_turn and index == 0 and pending_confirm_for_turn is not None
+                )
+                native_turn_no_frame = bool(
+                    step_native_turn is not None and step_native_turn.raw_frame is None and not audio_only_confirm_step
                 )
                 is_realtime_ws = self.adapter.arch == "realtime_ws"
                 in_place_ws = bool(getattr(self.adapter, "max_hot_ws_turns", None))
@@ -3886,59 +3981,40 @@ class QwenDirectLiveAgent:
                             marker = point
                     # Session already validated the JPEG and measured its dimensions.
                     max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
-                    step_mosaic, step_mosaic_versions = await self._build_linked_mosaic(
-                        raw_frame,
-                        allow_mosaic=step_focus is None,
-                        display_request=display_request,
-                    )
-                    if step_mosaic is not None:
-                        if reason := self._turn_block_reason(turn_authority):
-                            if reason != "cancelled":
-                                outcome = "error"
-                                turn_err = reason
-                                await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
-                            break
-                        scaled = await self._run_vision(
-                            scale_frame,
-                            step_mosaic.image,
-                            cursor_norm=None,
-                            frame_ts=raw_frame.t,
-                            seq=raw_frame.seq,
-                            tier=next_tier,
-                            budget_tokens=budget,
-                            max_bytes=max_bytes,
+                    if (
+                        step_native_turn is not None
+                        and step_native_turn.scaled_frame is not None
+                        and step_native_turn.raw_frame is raw_frame
+                        and step_focus is None
+                    ):
+                        scaled = step_native_turn.scaled_frame
+                        archive_frame = scaled
+                    else:
+                        step_mosaic, step_mosaic_versions = await self._build_linked_mosaic(
+                            raw_frame,
+                            allow_mosaic=step_focus is None,
+                            display_request=display_request,
                         )
-                        # Reference display pixels must never enter command history or recall_frame:
-                        # keep an active-display-only frame for archival / ContextManager storage.
-                        archive_frame = passthrough_jpeg(
-                            raw_frame.jpeg,
-                            raw_frame.width,
-                            raw_frame.height,
-                            frame_ts=raw_frame.t,
-                            seq=raw_frame.seq,
-                            tier=next_tier,
-                            budget_tokens=budget,
-                            max_bytes=max_bytes,
-                        )
-                        if archive_frame is None:
-                            archive_frame = await self._run_vision(
+                        if step_mosaic is not None:
+                            if reason := self._turn_block_reason(turn_authority):
+                                if reason != "cancelled":
+                                    outcome = "error"
+                                    turn_err = reason
+                                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                break
+                            scaled = await self._run_vision(
                                 scale_frame,
-                                raw_frame.jpeg,
+                                step_mosaic.image,
+                                cursor_norm=None,
                                 frame_ts=raw_frame.t,
                                 seq=raw_frame.seq,
                                 tier=next_tier,
                                 budget_tokens=budget,
                                 max_bytes=max_bytes,
                             )
-                        if reason := self._turn_block_reason(turn_authority):
-                            if reason != "cancelled":
-                                outcome = "error"
-                                turn_err = reason
-                                await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
-                            break
-                    else:
-                        if step_focus is None and marker is None:
-                            scaled = passthrough_jpeg(
+                            # Reference display pixels must never enter command history or recall_frame:
+                            # keep an active-display-only frame for archival / ContextManager storage.
+                            archive_frame = passthrough_jpeg(
                                 raw_frame.jpeg,
                                 raw_frame.width,
                                 raw_frame.height,
@@ -3948,27 +4024,55 @@ class QwenDirectLiveAgent:
                                 budget_tokens=budget,
                                 max_bytes=max_bytes,
                             )
-                        if scaled is None:
-                            scaled = await self._run_vision(
-                                scale_frame,
-                                raw_frame.jpeg,
-                                cursor_norm=marker,
-                                # The session clock timestamps receipt of this exact image.
-                                # Keep wait credit and interruption ordering on the monotonic clock.
-                                frame_ts=raw_frame.t,
-                                seq=raw_frame.seq,
-                                tier=next_tier,
-                                budget_tokens=budget,
-                                max_bytes=max_bytes,
-                                crop_focus_norm=step_focus,
-                            )
+                            if archive_frame is None:
+                                archive_frame = await self._run_vision(
+                                    scale_frame,
+                                    raw_frame.jpeg,
+                                    frame_ts=raw_frame.t,
+                                    seq=raw_frame.seq,
+                                    tier=next_tier,
+                                    budget_tokens=budget,
+                                    max_bytes=max_bytes,
+                                )
                             if reason := self._turn_block_reason(turn_authority):
                                 if reason != "cancelled":
                                     outcome = "error"
                                     turn_err = reason
                                     await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                                 break
-                        archive_frame = scaled
+                        else:
+                            if step_focus is None and marker is None:
+                                scaled = passthrough_jpeg(
+                                    raw_frame.jpeg,
+                                    raw_frame.width,
+                                    raw_frame.height,
+                                    frame_ts=raw_frame.t,
+                                    seq=raw_frame.seq,
+                                    tier=next_tier,
+                                    budget_tokens=budget,
+                                    max_bytes=max_bytes,
+                                )
+                            if scaled is None:
+                                scaled = await self._run_vision(
+                                    scale_frame,
+                                    raw_frame.jpeg,
+                                    cursor_norm=marker,
+                                    # The session clock timestamps receipt of this exact image.
+                                    # Keep wait credit and interruption ordering on the monotonic clock.
+                                    frame_ts=raw_frame.t,
+                                    seq=raw_frame.seq,
+                                    tier=next_tier,
+                                    budget_tokens=budget,
+                                    max_bytes=max_bytes,
+                                    crop_focus_norm=step_focus,
+                                )
+                                if reason := self._turn_block_reason(turn_authority):
+                                    if reason != "cancelled":
+                                        outcome = "error"
+                                        turn_err = reason
+                                        await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                    break
+                            archive_frame = scaled
                     step_crop_box = scaled.crop_box
                     step_crop_src_dim = (scaled.src_width, scaled.src_height)
                     step_tier = scaled.tier
@@ -3993,7 +4097,7 @@ class QwenDirectLiveAgent:
                     next_inspect_focus = None
                     cursor_norm = (
                         None
-                        if step_crop_box is not None
+                        if (step_crop_box is not None or (step_native_turn is not None and marker is None))
                         else (marker if marker is not None else self._normalized_pointer(raw_frame))
                     )
                     if step_mosaic is not None and cursor_norm is not None:
@@ -4179,6 +4283,8 @@ class QwenDirectLiveAgent:
                     step_mosaic_versions=step_mosaic_versions,
                     step_clock_marks=step_clock_marks,
                     step_dispatch_clock=step_dispatch_clock,
+                    step_native_turn=step_native_turn,
+                    native_turn_no_frame=native_turn_no_frame,
                 ):
                     nonlocal \
                         control, \
@@ -4191,7 +4297,8 @@ class QwenDirectLiveAgent:
                         last_action, \
                         step_pixel_changed
                     nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
-                    nonlocal turn_model_inspect, sensitive_intent, pending_confirm_for_turn
+                    nonlocal turn_model_inspect, display_readonly, readonly_intent
+                    nonlocal sensitive_intent, pending_confirm_for_turn
                     for ev in events:
                         if control != "continue" or self._cancel_event.is_set():
                             return
@@ -4282,8 +4389,30 @@ class QwenDirectLiveAgent:
                             cmd_text = str(cmd.args.get("text", "")).strip()
                             if cmd_text and is_sensitive_intent(cmd_text):
                                 sensitive_intent = True
+                        live_native_tx = (
+                            (step_native_turn.transcript or step_native_turn.transcript_partial).strip()
+                            if step_native_turn is not None
+                            else ""
+                        )
+                        if live_native_tx:
+                            if not display_readonly and self._display_readonly(live_native_tx):
+                                display_readonly = True
+                            if not readonly_intent and (display_readonly or is_readonly_intent(live_native_tx)):
+                                readonly_intent = True
+                            if not sensitive_intent and is_sensitive_intent(live_native_tx):
+                                sensitive_intent = True
                         if cmd.verb == "confirm_allow":
                             if audio_only_confirm_step and pending_confirm_for_turn is not None:
+                                if live_native_tx and _is_confirm_cancel_phrase(live_native_tx):
+                                    pending_confirm_for_turn = None
+                                    self._checkpoint_paused = False
+                                    self._takeover_paused = False
+                                    self._pending_ask_options.clear()
+                                    await self._emit_reply("已取消该操作。", text_input=text_input)
+                                    replied_this_step = True
+                                    executed.append("confirm_allow->cancelled_by_transcript")
+                                    control = "done"
+                                    return
                                 approved_item = pending_confirm_for_turn
                                 pending_confirm_for_turn = None
                                 rcpt, control = await self._dispatch_dsl(
@@ -4319,7 +4448,7 @@ class QwenDirectLiveAgent:
                                 pending_confirm_for_turn = None
                                 # Only the first model command disambiguates a new audio request from approval.
                                 self._reset_replay_state()
-                            if was_audio_only_confirm and cmd.verb in (
+                            if (was_audio_only_confirm or native_turn_no_frame) and cmd.verb in (
                                 "click",
                                 "double_click",
                                 "right_click",
@@ -4331,6 +4460,8 @@ class QwenDirectLiveAgent:
                                 input_hint = (
                                     "上一步仅根据语音判定确认，未附带屏幕画面；"
                                     "已放弃待确认操作，请结合最新画面重新定位后再执行。"
+                                    if was_audio_only_confirm
+                                    else "上一步未向模型上传屏幕画面，已拦截基于坐标的操作；请结合最新画面重新定位后再执行。"
                                 )
                                 rcpt, control = "audio_only_needs_frame", "observe"
                             else:
@@ -4530,9 +4661,13 @@ class QwenDirectLiveAgent:
                     step_clock_marks["submit"] = started
                     turn_ws = getattr(self.adapter, "_ws", None)
                     stream = (
-                        self.duplex.stream(stream_kwargs, turn_authority)
-                        if self.duplex
-                        else self.adapter.stream_turn(**stream_kwargs)
+                        step_native_turn.iter_deltas(cancel_event=self._cancel_event)
+                        if step_native_turn is not None
+                        else (
+                            self.duplex.stream(stream_kwargs, turn_authority)
+                            if self.duplex
+                            else self.adapter.stream_turn(**stream_kwargs)
+                        )
                     )
                     async with aclosing(stream):
                         async for delta in stream:
@@ -4723,7 +4858,9 @@ class QwenDirectLiveAgent:
                             if (text_input and is_hosted_error)
                             else ("操作中断，请检查当前画面。" + hosted_msg)
                         )
-                        if self.duplex:
+                        if self.native_vad:
+                            self.native_vad.report_dial_failure(exc, message=hosted_msg)
+                        elif self.duplex:
                             self.duplex.report_dial_failure(exc, message=hosted_msg)
                         elif hosted_fatal_status is not None and self.s.live is self:
                             self.backend.terminal_error = hosted_msg
@@ -4894,7 +5031,12 @@ class QwenDirectLiveAgent:
                             await self._emit_reply(err_msg, text_input=text_input)
                     if fatal_tel_status is not None:
                         fatal_msg = realtime_error_message(tel.error, hosted=True)
-                        if self.duplex:
+                        if self.native_vad:
+                            self.native_vad.report_dial_failure(
+                                HostedError(fatal_msg, status_code=fatal_tel_status),
+                                message=fatal_msg,
+                            )
+                        elif self.duplex:
                             self.duplex.report_dial_failure(
                                 HostedError(fatal_msg, status_code=fatal_tel_status),
                                 message=fatal_msg,
@@ -5138,6 +5280,7 @@ class QwenDirectLiveAgent:
                 and completed_title
                 and goal_key != self._last_reported_goal
                 and not self._cancel_event.is_set()
+                and (not self.native_vad or not self.native_vad.active or self.native_vad.active.authorized())
                 and (not self.duplex or not self.duplex.active or self.duplex.active.authorized())
                 and not self._closed
                 and not revoked_mid_turn
@@ -5194,7 +5337,9 @@ class QwenDirectLiveAgent:
                     elif self._interrupt_reason != "memory_revoked" or self.adapter._ws is turn_ws:
                         await self.adapter.close(abort=True)
                 elif not self._closed and not revoked_mid_turn and not self._audio_paused and self._worker is not None:
-                    if self.idle_disconnect_s and self.idle_disconnect_s < 15:
+                    if self.native_vad is not None:
+                        self.native_vad.arm_idle_disconnect()
+                    elif self.idle_disconnect_s and self.idle_disconnect_s < 15:
                         self._arm_idle_disconnect()
 
     def _can_open(self) -> bool:
@@ -5613,6 +5758,8 @@ class QwenDirectLiveAgent:
                         self._discard_queued_turns("superseded")
                         if self.duplex:
                             self.duplex.mailbox.clear_all()
+                        if self.native_vad:
+                            self.native_vad.reset_candidate("superseded")
                         self.context._queue_checkpoint(generation=generation)
                         await self._ask_confirmation(summary, text_input=text_input)
                         return "local_ax_guard_confirm", "confirm_handoff"
