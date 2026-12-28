@@ -1067,6 +1067,16 @@ def _bound_text_verified(observed: object, text: str) -> bool:
     return len(text) < 200 and not observed.get("truncated") and observed.get("value") == text
 
 
+def _drive_text_verified(observed: object) -> bool:
+    """Foreground drive `type` readback proof: content-free AX insertion confirmation only."""
+    return (
+        isinstance(observed, dict)
+        and observed.get("via") in ("hid-events", "pid-events")
+        and observed.get("ax_result") == "insertion_verified"
+        and observed.keys() <= {"via", "ax_result", "front", "posted"}
+    )
+
+
 @dataclass
 class LiveStep:
     """One model frame, one client dispatch. An ACK alone cannot verify the effect."""
@@ -1985,6 +1995,13 @@ class WireSink(Executor):
             elif step.after_click and s.direct_live_client and resolve_platform(s.platform) == "macos":
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
+            elif (
+                cmd.verb == "type"
+                and s.mode == "drive"
+                and s.direct_live_client
+                and resolve_platform(s.platform) == "macos"
+            ):
+                step.text_verified = _drive_text_verified(observed)
             elif (
                 cmd.verb == "copy"
                 and isinstance(observed, dict)
@@ -3078,10 +3095,25 @@ class SessionBrain(Brain):
             else:
                 s = self.executor.s
                 fresh = await _wait_after_input(
-                    s, self.executor, source.seq, 1.5, extra=lambda f: f.jpeg != source.jpeg
+                    s, self.executor, source.seq, 3.0, extra=lambda f: f.jpeg != source.jpeg
                 )
-                score = await self._early_done() if fresh and not self._stopping() else None
-                if score is not None and score >= 0.9 and not self._stopping():
+
+                # The wait returns the first match, but both judgments read the newest frame.
+                def eligible(frame: Frame | None) -> bool:
+                    return (
+                        frame is not None
+                        and frame.jpeg != source.jpeg
+                        and _after_input(s, self.executor, frame, source.seq)
+                    )
+
+                score = await self._early_done(accept_frame=eligible) if fresh and not self._stopping() else None
+                if (
+                    score is not None
+                    and score >= 0.9
+                    and not self._stopping()
+                    and not self._frames_held_now()
+                    and eligible(s.ring.newest())
+                ):
                     result.status, result.verified_p = "done", score
                     result.summary = "已核实操作结果。"
                 else:
