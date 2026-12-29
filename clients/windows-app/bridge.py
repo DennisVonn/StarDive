@@ -381,9 +381,42 @@ def _report_activation_funnel(req):
         return dict(ok=False)
 
 
+WHOAMI_TIMEOUT_S = 35
+
+
+def _whoami():
+    from freefall import raixis_auth
+
+    # HTTP timeouts do not bound refresh lock waits or the entire retry sequence.
+    deadline = time.monotonic() + WHOAMI_TIMEOUT_S
+    profile = None
+
+    def lookup():
+        nonlocal profile
+        try:
+            profile = _profile(raixis_auth.fetch_account(timeout=11.0))
+        except raixis_auth.RaixisAuthError as exc:
+            if str(exc) == "not signed in to Raixis; run `stardive login`":
+                profile = dict(signed=False)
+            elif str(exc) == "Raixis session expired; run `stardive login` again":
+                profile = dict(signed=False, expired=True)
+        except Exception:
+            # Never let credential or response details escape via the thread traceback.
+            return
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(max(0, deadline - time.monotonic()))
+    if worker.is_alive() or profile is None:
+        raise Failure("未能验证锐识账号，请检查登录状态或网络。")
+    return profile
+
+
 def account(action, extra=b""):
     if action not in ("whoami", "login", "logout"):
         raise Failure("不支持的账号操作")
+    if action == "whoami":
+        return _whoami()
     if action == "logout" and not confirm("退出锐识", "退出本机锐识账号？"):
         raise Failure("已取消退出")
     if action == "login":
@@ -397,21 +430,10 @@ def account(action, extra=b""):
     )
     data = json.loads(result.stdout)
     if result.returncode or data.get("ok") is not True:
-        # The CLI also reports authenticated=false for network failures.
-        # Only its explicit missing/expired session errors mean signed out.
-        if action == "whoami" and data.get("authenticated") is False:
-            if data.get("error") == "not signed in to Raixis; run `stardive login`":
-                return dict(signed=False)
-            if data.get("error") == "Raixis session expired; run `stardive login` again":
-                return dict(signed=False, expired=True)
         raise Failure("未能验证锐识账号，请检查登录状态或网络。")
-    if action == "logout":
-        if not data.get("logged_out"):
-            raise Failure("退出失败")
-        return dict(signed=False)
-    if not (data.get("authenticated") or data.get("logged_in")):
-        raise Failure("请先登录锐识账号")
-    return _profile(data)
+    if not data.get("logged_out"):
+        raise Failure("退出失败")
+    return dict(signed=False)
 
 
 def allowed_account():
@@ -1233,18 +1255,19 @@ def run(req, extra=b""):
             raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。")
         if provider not in allowed:
             raise Failure("当前模型服务没有本机记忆。")
+        read = req.get("action") == "read"
+        store = None
         try:
-            store = windows_memory.Memory(provider, recover=req.get("action") == "read")
-        except PermissionError:
-            raise Failure("没有权限访问本机记忆，请检查存储权限。") from None
-        except (OSError, ValueError, RecursionError):
-            raise Failure("本机记忆读取或解密失败，已保留原文件。") from None
-        try:
-            return store.snapshot() if req.get("action") == "read" else store.update(req)
-        except (OSError, RecursionError):
+            store = windows_memory.Memory(provider, recover=read, load=read)
+            return store.snapshot() if read else store.update(req)
+        except (OSError, ValueError, RecursionError) as exc:
+            if store is None or not store.loaded:
+                if isinstance(exc, PermissionError):
+                    raise Failure("没有权限访问本机记忆，请检查存储权限。") from None
+                raise Failure("本机记忆读取或解密失败，已保留原文件。") from None
+            if isinstance(exc, ValueError):
+                raise Failure("记忆内容无效、包含敏感信息或已有变动，请刷新后重试。") from None
             raise Failure("本机记忆保存失败，请检查存储权限后重试。") from None
-        except ValueError:
-            raise Failure("记忆内容无效、包含敏感信息或已有变动，请刷新后重试。") from None
     if op == "version_info":
         from freefall import __version__, hotfix
 
