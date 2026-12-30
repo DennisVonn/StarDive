@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import statistics
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, TypedDict
 
@@ -116,7 +117,6 @@ async def run_chrome_eval_cli(args) -> int:
                         await asyncio.sleep(0.1)
                         await env.refresh_control_boxes()
 
-                    ctx = ContextManager(policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10))
                     cal = (
                         ClickCalibration(
                             dy_norm=12.0 if label == "C_deepseek_flash_asr" else 0.0, snap_radius_norm=20.0
@@ -124,16 +124,6 @@ async def run_chrome_eval_cli(args) -> int:
                         if args.calibrate
                         else ClickCalibration()
                     )
-                    rt = StarDiveRuntime(
-                        adapter,
-                        env,
-                        context=ctx,
-                        calibration=cal,
-                        enable_roi_guard=False,
-                        max_steps=5,
-                        settle_delay_s=0.1,
-                    )
-
                     pcm = audio_map[c["case_id"]]
                     if adapter.arch == "multimodal_http":
                         vad = EnergyVAD(silence_ms=650)
@@ -147,8 +137,19 @@ async def run_chrome_eval_cli(args) -> int:
                         if utt is not None:
                             pcm = utt.pcm
 
-                    await adapter.reset_session(ctx.system_prompt)
-                    ep = await rt.run_episode(audio_pcm=pcm)
+                    ctx = ContextManager(policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10))
+                    with closing(ctx.store):
+                        rt = StarDiveRuntime(
+                            adapter,
+                            env,
+                            context=ctx,
+                            calibration=cal,
+                            enable_roi_guard=False,
+                            max_steps=5,
+                            settle_delay_s=0.1,
+                        )
+                        await adapter.reset_session(ctx.system_prompt)
+                        ep = await rt.run_episode(audio_pcm=pcm)
                     dom = await env.read_dom_state()
                     passed = c["check"](dom, ep.final_status)
                     first_ttft = ep.steps[0].telemetry.ttft_ms if ep.steps else 0.0
